@@ -1,0 +1,15 @@
+services:
+  k8s-config-mcp:
+    build: .
+    container_name: k8s-config-mcp
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./repos.yaml:/app/repos.yaml:ro
+      - repo_cache:/repos
+
+volumes:
+  repo_cache:
