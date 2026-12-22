@@ -4,10 +4,10 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 import httpx
-import yaml
 
 logger = logging.getLogger("k8s-config-mcp")
 
@@ -15,27 +15,28 @@ GHE_HOST = os.environ["GHE_HOST"].rstrip("/")  # Örn: https://github.sirket.com
 GHE_API_URL = f"{GHE_HOST}/api/v3"
 GHE_TOKEN = os.environ["GHE_TOKEN"]
 REPOS_BASE_DIR = Path(os.environ.get("REPOS_BASE_DIR", "/repos"))
-REPOS_CONFIG_FILE = Path(os.environ.get("REPOS_CONFIG_FILE", "/app/repos.yaml"))
 BOT_NAME = os.environ.get("BOT_NAME", "k8s-config-bot")
 BOT_EMAIL = os.environ.get("BOT_EMAIL", "k8s-config-bot@sirket.com")
 
+# Opsiyonel: Sadece belirli bir organizasyondaki repoları almak istersen (boşsa hepsini alır)
+GHE_ORG_FILTER = os.environ.get("GHE_ORG_FILTER", "").strip()
+SYNC_TTL_SECONDS = int(os.environ.get("SYNC_TTL_SECONDS", "60"))
+
+ALLOWED_REPOS: dict[str, dict] = {}
 _repo_locks: dict[str, threading.Lock] = {}
+_last_sync: dict[str, float] = {}
+_discovery_lock = threading.Lock()
 
 
-def load_repos() -> dict[str, dict]:
-    with open(REPOS_CONFIG_FILE, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
-    repos = data.get("repos", {})
-    for name in repos:
-        _repo_locks.setdefault(name, threading.Lock())
-    return repos
-
-
-ALLOWED_REPOS = load_repos()
+def _ghe_headers() -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {GHE_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
 
 
 def _git_env() -> dict[str, str]:
-    """Token'ı .git/config'e yazmadan credential helper üzerinden verir."""
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
@@ -54,29 +55,79 @@ def _run_git(args: list[str], cwd: Path | None = None, check: bool = True) -> su
     )
 
 
-def init_repos() -> None:
-    """Servis başlarken izinli repoları clone'lar veya günceller."""
+def discover_and_init_repos() -> list[str]:
+    """Token'ın erişebildiği tüm aktif repoları GHE API'den çeker ve clone'lar."""
     REPOS_BASE_DIR.mkdir(parents=True, exist_ok=True)
-    for name, cfg in ALLOWED_REPOS.items():
-        repo_dir = REPOS_BASE_DIR / name
-        clone_url = f"{GHE_HOST}/{cfg['full_name']}.git"
+    discovered: dict[str, dict] = {}
+
+    with httpx.Client(timeout=20.0) as client:
+        page = 1
+        while True:
+            resp = client.get(
+                f"{GHE_API_URL}/user/repos",
+                headers=_ghe_headers(),
+                params={"per_page": 100, "page": page, "sort": "full_name"},
+            )
+            resp.raise_for_status()
+            batch = resp.json()
+            if not batch:
+                break
+
+            for r in batch:
+                if r.get("archived") or r.get("disabled"):
+                    continue
+                if GHE_ORG_FILTER and r["owner"]["login"].lower() != GHE_ORG_FILTER.lower():
+                    continue
+
+                full_name = r["full_name"]  # org/repo-adi (çakışmayı önlemek için key olarak kullanılır)
+                discovered[full_name] = {
+                    "full_name": full_name,
+                    "base_branch": r.get("default_branch") or "main",
+                }
+
+            if len(batch) < 100:
+                break
+            page += 1
+
+    with _discovery_lock:
+        ALLOWED_REPOS.clear()
+        ALLOWED_REPOS.update(discovered)
+        for full_name in ALLOWED_REPOS:
+            _repo_locks.setdefault(full_name, threading.Lock())
+
+    for full_name, cfg in list(ALLOWED_REPOS.items()):
+        repo_dir = _repo_dir(full_name)
+        clone_url = f"{GHE_HOST}/{full_name}.git"
         if not (repo_dir / ".git").exists():
-            logger.info("Cloning repo: %s", name)
+            repo_dir.parent.mkdir(parents=True, exist_ok=True)
+            logger.info("Cloning repo: %s", full_name)
             _run_git(["clone", "--branch", cfg["base_branch"], clone_url, str(repo_dir)])
+            _last_sync[full_name] = time.time()
         else:
-            sync_repo(name)
+            sync_repo(full_name, force=True)
+
+    return sorted(ALLOWED_REPOS.keys())
 
 
-def sync_repo(repo: str) -> Path:
+def _repo_dir(repo: str) -> Path:
+    return REPOS_BASE_DIR / repo
+
+
+def sync_repo(repo: str, force: bool = False) -> Path:
     if repo not in ALLOWED_REPOS:
-        raise ValueError(f"Yetkisiz repo: {repo}")
+        raise ValueError(f"Yetkisiz veya bulunamayan repo: {repo}. (Format: org/repo)")
     cfg = ALLOWED_REPOS[repo]
-    repo_dir = REPOS_BASE_DIR / repo
+    repo_dir = _repo_dir(repo)
     base = cfg["base_branch"]
+
+    now = time.time()
+    if not force and (now - _last_sync.get(repo, 0)) < SYNC_TTL_SECONDS:
+        return repo_dir
 
     with _repo_locks[repo]:
         _run_git(["fetch", "origin", base], cwd=repo_dir)
         _run_git(["reset", "--hard", f"origin/{base}"], cwd=repo_dir)
+        _last_sync[repo] = time.time()
     return repo_dir
 
 
@@ -98,8 +149,8 @@ def _sanitize_branch(hint: str) -> str:
 
 def search_in_repos(query: str) -> str:
     results = []
-    for name in ALLOWED_REPOS:
-        repo_dir = sync_repo(name)
+    for full_name in list(ALLOWED_REPOS.keys()):
+        repo_dir = sync_repo(full_name, force=False)
         proc = subprocess.run(
             ["rg", "-n", "--max-count", "10", "--glob", "!.git/*", query, str(repo_dir)],
             capture_output=True,
@@ -107,12 +158,12 @@ def search_in_repos(query: str) -> str:
         )
         if proc.stdout:
             cleaned = proc.stdout.replace(str(repo_dir) + "/", "")
-            results.append(f"=== {name} ===\n{cleaned.strip()}")
+            results.append(f"=== {full_name} ===\n{cleaned.strip()}")
     return "\n\n".join(results) if results else "Eşleşme bulunamadı."
 
 
 def read_repo_file(repo: str, rel_path: str) -> str:
-    repo_dir = sync_repo(repo)
+    repo_dir = sync_repo(repo, force=True)
     target = _safe_rel_path(repo_dir, rel_path)
     if not target.is_file():
         raise FileNotFoundError(f"Dosya bulunamadı: {repo}/{rel_path}")
@@ -120,7 +171,7 @@ def read_repo_file(repo: str, rel_path: str) -> str:
 
 
 def validate_kustomize_change(repo: str, rel_path: str, updated_content: str, overlay_dir: str) -> str:
-    repo_dir = sync_repo(repo)
+    repo_dir = sync_repo(repo, force=True)
     base = ALLOWED_REPOS[repo]["base_branch"]
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -154,7 +205,7 @@ def create_ghe_pr(
     pr_title: str,
     pr_description: str,
 ) -> str:
-    repo_dir = sync_repo(repo)
+    repo_dir = sync_repo(repo, force=True)
     cfg = ALLOWED_REPOS[repo]
     base = cfg["base_branch"]
     branch_name = _sanitize_branch(branch_hint)
@@ -184,11 +235,6 @@ def create_ghe_pr(
             _run_git(["branch", "-D", branch_name], cwd=repo_dir, check=False)
 
     url = f"{GHE_API_URL}/repos/{cfg['full_name']}/pulls"
-    headers = {
-        "Authorization": f"Bearer {GHE_TOKEN}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
     payload = {
         "title": pr_title,
         "head": branch_name,
@@ -197,7 +243,7 @@ def create_ghe_pr(
     }
 
     with httpx.Client(timeout=20.0) as client:
-        resp = client.post(url, headers=headers, json=payload)
+        resp = client.post(url, headers=_ghe_headers(), json=payload)
         resp.raise_for_status()
         pr_url = resp.json()["html_url"]
 

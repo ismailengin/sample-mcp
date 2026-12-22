@@ -17,19 +17,25 @@ mcp = FastMCP(
 
 @mcp.tool()
 def list_allowed_repos() -> list[str]:
-    """Erişim izni olan tüm Kubernetes config repolarını listeler."""
-    return list(git_ops.ALLOWED_REPOS.keys())
+    """Token'ın erişebildiği tüm aktif repoları (org/repo formatında) listeler."""
+    return sorted(git_ops.ALLOWED_REPOS.keys())
+
+
+@mcp.tool()
+def refresh_repos() -> list[str]:
+    """GitHub Enterprise'dan yetkili repo listesini yeniden çeker ve yeni repoları clone'lar."""
+    return git_ops.discover_and_init_repos()
 
 
 @mcp.tool()
 def search_configs(query: str) -> str:
-    """İzinli tüm repolarda uygulama, ConfigMap, Secret veya key adına göre arama yapar."""
+    """Yetkili tüm repolarda uygulama, ConfigMap, Secret veya key adına göre arama yapar."""
     return git_ops.search_in_repos(query)
 
 
 @mcp.tool()
 def get_file(repo: str, path: str) -> str:
-    """Belirtilen repo içindeki dosyanın güncel içeriğini okur."""
+    """Belirtilen repo (org/repo) içindeki dosyanın güncel içeriğini okur."""
     return git_ops.read_repo_file(repo, path)
 
 
@@ -66,6 +72,7 @@ def create_pull_request(
 
 
 if __name__ == "__main__":
-    git_ops.init_repos()
+    repos = git_ops.discover_and_init_repos()
+    logging.info("Discovered %d repositories.", len(repos))
     transport = os.environ.get("MCP_TRANSPORT", "sse")
     mcp.run(transport=transport)
